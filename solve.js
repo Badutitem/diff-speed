@@ -1,4 +1,4 @@
-// Fast exact drop-in for makefun-diff 1.0.0 (diff-speed-01-run-20261126). v2.2.
+// Fast exact drop-in for makefun-diff 1.0.0 (diff-speed-01-run-20261126). v2.4.1.
 //
 // Same answers as vendor/makefun-diff/index.js on every input, by the same rule:
 // common prefix, then common suffix, then Myers greedy with the deletion-on-tie
@@ -6,11 +6,18 @@
 // is only how the search runs:
 //   - lines are interned to integer ids (one Map lookup per line), so the snake
 //     walks compare ints, never strings;
-//   - the search keeps TWO rolling V rows (cache-hot) plus a checkpoint row every
-//     K depths; the winning path is rebuilt segment by segment, recomputing each
-//     segment's rows from its checkpoint with the reference's own forward choice
-//     rule, so the chosen path is identical. (v1 kept every V row in one 67 MB
-//     buffer; the snapshot writes missed the cache and cost most of the win.)
+//   - the search writes EVERY V row into one triangular store (row d at
+//     buf[d*d], entry k at buf[d*d + k + d]; the buffer is reused across
+//     run() calls and grows by doubling), and the backtrack reads the stored
+//     rows directly — no segment recompute. (v2.2 recomputed every row once
+//     in the backtrack, which cost as much as the forward pass; v1 kept all
+//     rows in one 67 MB full-width buffer whose writes missed the cache.)
+//   - v2.4: the triangular store is Uint16Array (x <= 65534 covers the
+//     spec's 20k-40k-line cases; halves V traffic vs Int32, ~1.08-1.10x).
+//     Inputs above 65534 lines fall back to the verbatim v2.3 Int32 path
+//     (v2.4.1: wired up — v2.4 shipped it unreachable with a self-calling
+//     guard, and the shared NO=0xFFFF sentinel was invalid above 65534;
+//     the Int32 path now uses NO32=0x7fffffff, v2.3's sentinel).
 //   - snakes end on sentinels (a[n] = -1, b[m] = -2), so the inner walk has no
 //     bounds checks.
 //   - tokenize stores split parts directly (no per-line '\n' copy); the patch
@@ -19,7 +26,6 @@
 // the reference line for line. Deterministic: no randomness, no clock, no I/O.
 
 const BARE = 0x40000000; // mark on the last line's id when it has no trailing \n
-const K = 64; // checkpoint every K depths
 
 /** Tokenize + intern one text. Returns { lines, ids, n, bare }.
  *  lines: the split parts (no '\n'); the last line is bare iff bare is true.
@@ -54,32 +60,59 @@ function tokenizeIds(text, map) {
  *  both ends, else -1. The index, not k, because k = -1 is a legitimate
  *  winning diagonal and would collide with the -1 no-win sentinel (v2.2
  *  fix: the search looped forever on any input whose win is k = -1). */
-const NO = 0x7fffffff;
-function stepRow(d, prev, cur, a, n, b, m, off) {
-  const hi = off + d;
-  let idx = off - d;
-  // k = -d: insertion only, from (d-1, -d+1).
+const NO = 0xFFFF;
+const NO32 = 0x7fffffff; // no-path sentinel for the Int32 path (v2.3's NO).
+// Reusable triangular V store: row d occupies buf[d*d .. d*d+2d], entry k at
+// buf[d*d + k + d]. Grows by doubling; reused across run() calls in a process
+// (every slot a backtrack reads was written by the forward pass of that run).
+let VBUF = new Uint16Array(1 << 20);
+function ensureV(d) {
+  const need = d * (d + 2) + 1;
+  if (VBUF.length < need) {
+    let cap = VBUF.length;
+    while (cap < need) cap *= 2;
+    const nb = new Uint16Array(cap);
+    nb.set(VBUF);
+    VBUF = nb;
+  }
+}
+let VBUF32 = new Int32Array(1 << 20);
+function ensureV32(d) {
+  const need = d * (d + 2) + 1;
+  if (VBUF32.length < need) {
+    let cap = VBUF32.length;
+    while (cap < need) cap *= 2;
+    const nb = new Int32Array(cap);
+    nb.set(VBUF32);
+    VBUF32 = nb;
+  }
+}
+function stepRowTri32(d, buf, a, n, b, m) {
+  const pB = (d - 1) * (d - 1);
+  const cB = d * d;
+  // k = -d: insertion only, from prev k = -d+1 (prev index 0).
   {
-    const xp = prev[idx + 1];
+    const xp = buf[pB];
     if (xp - (-d + 1) < m) {
       let xx = xp;
       let yy = xx + d;
       while (a[xx] === b[yy]) { xx++; yy++; }
-      cur[idx] = xx;
-      if (xx >= n && yy >= m) return idx;
+      buf[cB] = xx;
+      if (xx >= n && yy >= m) return 0;
     } else {
-      cur[idx] = NO;
+      buf[cB] = NO32;
     }
   }
-  // Interior k: both candidates, indices always in range.
-  for (idx = off - d + 2; idx < hi; idx += 2) {
-    const k = idx - off;
-    const xm = prev[idx - 1];
-    const xp = prev[idx + 1];
+  // Interior k: cur index j = k + d runs 2, 4, ... 2d-2; del from prev j-2,
+  // ins from prev j.
+  for (let j = 2; j < 2 * d; j += 2) {
+    const k = j - d;
+    const xm = buf[pB + j - 2];
+    const xp = buf[pB + j];
     const delOK = xm < n;
     const insOK = xp - (k + 1) < m;
     if (!delOK && !insOK) {
-      cur[idx] = NO;
+      buf[cB + j] = NO32;
       continue;
     }
     let xx;
@@ -87,117 +120,76 @@ function stepRow(d, prev, cur, a, n, b, m, off) {
     else xx = xp;
     let yy = xx - k;
     while (a[xx] === b[yy]) { xx++; yy++; }
-    cur[idx] = xx;
-    if (xx >= n && yy >= m) return idx;
+    buf[cB + j] = xx;
+    if (xx >= n && yy >= m) return j;
   }
-  // k = d: deletion only, from (d-1, d-1).
+  // k = d: deletion only, from prev k = d-1 (prev index 2d-2).
   {
-    const xm = prev[idx - 1];
+    const xm = buf[pB + 2 * d - 2];
     if (xm < n) {
       let xx = xm + 1;
       let yy = xx - d;
       while (a[xx] === b[yy]) { xx++; yy++; }
-      cur[idx] = xx;
-      if (xx >= n && yy >= m) return idx;
+      buf[cB + 2 * d] = xx;
+      if (xx >= n && yy >= m) return 2 * d;
     } else {
-      cur[idx] = NO;
+      buf[cB + 2 * d] = NO32;
     }
   }
   return -1;
 }
 
-/** Myers on trimmed id arrays (with sentinels at a[n], b[m]).
- *  Returns the edit runs [{kind, count}] in order (0 = keep, 1 = delete,
- *  2 = insert). */
-function myersRuns(a, n, b, m) {
+function myersRuns32(a, n, b, m) {
   if (n === 0 && m === 0) return [];
   if (n === 0) return [{ kind: 2, count: m }];
   if (m === 0) return [{ kind: 1, count: n }];
 
-  const off = n + m + 2; // |k| <= d <= n + m, so k + off stays in range
-  const width = 2 * off + 1;
-  let prev = new Int32Array(width);
-  let cur = new Int32Array(width);
+  // Int32 path (v2.3 verbatim, NO32 sentinel): reached only via run()
+  // dispatch for trimmed middles above 65534 lines. v2.4.1 fix: this
+  // function was dead code with a self-calling guard; see run().
 
-  // d = 0: the initial snake from (0,0).
+  // d = 0: the initial snake from (0,0); row 0 is the single entry buf[0].
   let x = 0;
   let y = 0;
   while (a[x] === b[y]) { x++; y++; }
-  prev[off] = x;
+  VBUF32[0] = x;
   if (x >= n && y >= m) return x > 0 ? [{ kind: 0, count: x }] : [];
-  const checkpoints = [prev.slice(off, off + 1)]; // row 0, entry k = 0
 
   let D = -1;
   let Kwin = 0;
   for (let d = 1; ; d++) {
-    const win = stepRow(d, prev, cur, a, n, b, m, off);
-    if (d % K === 0) {
-      // Checkpoint row d (entries k = -d..d step 2, stored at index k + d).
-      const cp = new Int32Array(2 * d + 1);
-      for (let k = -d; k <= d; k += 2) cp[k + d] = cur[k + off];
-      checkpoints.push(cp);
-    }
-    const t = prev;
-    prev = cur;
-    cur = t;
+    ensureV32(d);
+    const win = stepRowTri32(d, VBUF32, a, n, b, m);
     if (win !== -1) {
       D = d;
-      Kwin = win - off; // stepRow returns the winning index (k + off)
+      Kwin = win - d;
       break;
     }
   }
-  // prev now holds row D (swapped after the winning stepRow).
 
-  // Backtrack segment by segment. Segment s covers rows [s*K, min((s+1)*K, D)].
-  // Recompute a segment's rows from its checkpoint into a flat buffer (row d at
-  // offset (d - s*K) * width, indexed by k + off), then walk it downward.
+  // Backtrack straight down the stored rows, d = D .. 1.
   const ops = []; // reversed ops {kind, count}
   let k = Kwin;
-  let cx = prev[k + off]; // X at (D, Kwin); cx === n
-  // Segment rows are only as wide as the search actually went (|k| <= D).
-  const off2 = D;
-  const width2 = 2 * D + 1;
-  const segBuf = new Int32Array((K + 1) * width2);
-  for (let s = Math.floor(D / K); s >= 0; s--) {
-    const segStart = s * K;
-    const segEnd = Math.min((s + 1) * K, D);
-    // Seed the segment buffer with the checkpoint row segStart.
-    const cp = checkpoints[s];
-    const base0 = 0;
-    for (let kk = -segStart; kk <= segStart; kk += 2) {
-      segBuf[base0 + kk + off2] = cp[kk + segStart];
+  let cx = VBUF32[D * D + Kwin + D]; // X at (D, Kwin); cx === n
+  for (let d = D; d >= 1; d--) {
+    const pB = (d - 1) * (d - 1);
+    const xm = k - 1 >= -(d - 1) ? VBUF32[pB + (k - 1) + (d - 1)] : NO32;
+    const xp = k + 1 <= d - 1 ? VBUF32[pB + (k + 1) + (d - 1)] : NO32;
+    const canR = xm < n;
+    const canA = xp - (k + 1) < m;
+    const isDel = canR && (!canA || xm + 1 >= xp);
+    const xPre = isDel ? xm + 1 : xp;
+    const snake = cx - xPre;
+    if (snake > 0) ops.push({ kind: 0, count: snake });
+    if (isDel) {
+      ops.push({ kind: 1, count: 1 });
+      k = k - 1;
+      cx = xm;
+    } else {
+      ops.push({ kind: 2, count: 1 });
+      k = k + 1;
+      cx = xp;
     }
-    // Recompute rows segStart+1 .. segEnd into the segment buffer.
-    for (let d = segStart + 1; d <= segEnd; d++) {
-      const pBase = (d - 1 - segStart) * width2;
-      const cBase = (d - segStart) * width2;
-      // stepRow works on full-width rows; adapt by passing views offset so
-      // that index k+off lands in the right row slice.
-      stepRowInto(d, segBuf, pBase, cBase, a, n, b, m, off2);
-    }
-    // Walk this segment downward from (segEnd or D, k) to row segStart.
-    const top = s === Math.floor(D / K) ? D : segEnd;
-    for (let d = top; d > segStart; d--) {
-      const pBase = (d - 1 - segStart) * width2;
-      const xm = k - 1 >= -(d - 1) ? segBuf[pBase + (k - 1) + off2] : NO;
-      const xp = k + 1 <= d - 1 ? segBuf[pBase + (k + 1) + off2] : NO;
-      const canR = xm < n;
-      const canA = xp - (k + 1) < m;
-      const isDel = canR && (!canA || xm + 1 >= xp);
-      const xPre = isDel ? xm + 1 : xp;
-      const snake = cx - xPre;
-      if (snake > 0) ops.push({ kind: 0, count: snake });
-      if (isDel) {
-        ops.push({ kind: 1, count: 1 });
-        k = k - 1;
-        cx = xm;
-      } else {
-        ops.push({ kind: 2, count: 1 });
-        k = k + 1;
-        cx = xp;
-      }
-    }
-    // cx is now X at (segStart, k) — the next segment's entry point.
   }
   // The d = 0 initial snake.
   if (cx > 0) ops.push({ kind: 0, count: cx });
@@ -213,29 +205,36 @@ function myersRuns(a, n, b, m) {
   return runs;
 }
 
-/** stepRow writing into a flat segment buffer: row d-1 at pBase, row d at cBase. */
-function stepRowInto(d, buf, pBase, cBase, a, n, b, m, off) {
-  const hi = off + d;
-  let idx = off - d;
+/** One Myers row into the triangular V store: row d at buf[d*d], entry k at
+ *  buf[d*d + k + d]; row d-1 at buf[(d-1)*(d-1)], entry k at buf[pB + k + d-1].
+ *  Returns the winning j = k + d (>= 0) when some k reaches both ends, else -1.
+ *  Same choice rule as the reference (deletion wins ties, no edge pruning). */
+function stepRowTri(d, buf, a, n, b, m) {
+  const pB = (d - 1) * (d - 1);
+  const cB = d * d;
+  // k = -d: insertion only, from prev k = -d+1 (prev index 0).
   {
-    const xp = buf[pBase + idx + 1];
+    const xp = buf[pB];
     if (xp - (-d + 1) < m) {
       let xx = xp;
       let yy = xx + d;
       while (a[xx] === b[yy]) { xx++; yy++; }
-      buf[cBase + idx] = xx;
+      buf[cB] = xx;
+      if (xx >= n && yy >= m) return 0;
     } else {
-      buf[cBase + idx] = NO;
+      buf[cB] = NO;
     }
   }
-  for (idx = off - d + 2; idx < hi; idx += 2) {
-    const k = idx - off;
-    const xm = buf[pBase + idx - 1];
-    const xp = buf[pBase + idx + 1];
+  // Interior k: cur index j = k + d runs 2, 4, ... 2d-2; del from prev j-2,
+  // ins from prev j.
+  for (let j = 2; j < 2 * d; j += 2) {
+    const k = j - d;
+    const xm = buf[pB + j - 2];
+    const xp = buf[pB + j];
     const delOK = xm < n;
     const insOK = xp - (k + 1) < m;
     if (!delOK && !insOK) {
-      buf[cBase + idx] = NO;
+      buf[cB + j] = NO;
       continue;
     }
     let xx;
@@ -243,19 +242,89 @@ function stepRowInto(d, buf, pBase, cBase, a, n, b, m, off) {
     else xx = xp;
     let yy = xx - k;
     while (a[xx] === b[yy]) { xx++; yy++; }
-    buf[cBase + idx] = xx;
+    buf[cB + j] = xx;
+    if (xx >= n && yy >= m) return j;
   }
+  // k = d: deletion only, from prev k = d-1 (prev index 2d-2).
   {
-    const xm = buf[pBase + idx - 1];
+    const xm = buf[pB + 2 * d - 2];
     if (xm < n) {
       let xx = xm + 1;
       let yy = xx - d;
       while (a[xx] === b[yy]) { xx++; yy++; }
-      buf[cBase + idx] = xx;
+      buf[cB + 2 * d] = xx;
+      if (xx >= n && yy >= m) return 2 * d;
     } else {
-      buf[cBase + idx] = NO;
+      buf[cB + 2 * d] = NO;
     }
   }
+  return -1;
+}
+
+/** Myers on trimmed id arrays (with sentinels at a[n], b[m]).
+ *  Returns the edit runs [{kind, count}] in order (0 = keep, 1 = delete,
+ *  2 = insert). Forward pass writes every V row into the triangular store;
+ *  backtrack reads the stored rows — no recompute. */
+function myersRuns(a, n, b, m) {
+  if (n === 0 && m === 0) return [];
+  if (n === 0) return [{ kind: 2, count: m }];
+  if (m === 0) return [{ kind: 1, count: n }];
+
+  // d = 0: the initial snake from (0,0); row 0 is the single entry buf[0].
+  let x = 0;
+  let y = 0;
+  while (a[x] === b[y]) { x++; y++; }
+  VBUF[0] = x;
+  if (x >= n && y >= m) return x > 0 ? [{ kind: 0, count: x }] : [];
+
+  let D = -1;
+  let Kwin = 0;
+  for (let d = 1; ; d++) {
+    ensureV(d);
+    const win = stepRowTri(d, VBUF, a, n, b, m);
+    if (win !== -1) {
+      D = d;
+      Kwin = win - d;
+      break;
+    }
+  }
+
+  // Backtrack straight down the stored rows, d = D .. 1.
+  const ops = []; // reversed ops {kind, count}
+  let k = Kwin;
+  let cx = VBUF[D * D + Kwin + D]; // X at (D, Kwin); cx === n
+  for (let d = D; d >= 1; d--) {
+    const pB = (d - 1) * (d - 1);
+    const xm = k - 1 >= -(d - 1) ? VBUF[pB + (k - 1) + (d - 1)] : NO;
+    const xp = k + 1 <= d - 1 ? VBUF[pB + (k + 1) + (d - 1)] : NO;
+    const canR = xm < n;
+    const canA = xp - (k + 1) < m;
+    const isDel = canR && (!canA || xm + 1 >= xp);
+    const xPre = isDel ? xm + 1 : xp;
+    const snake = cx - xPre;
+    if (snake > 0) ops.push({ kind: 0, count: snake });
+    if (isDel) {
+      ops.push({ kind: 1, count: 1 });
+      k = k - 1;
+      cx = xm;
+    } else {
+      ops.push({ kind: 2, count: 1 });
+      k = k + 1;
+      cx = xp;
+    }
+  }
+  // The d = 0 initial snake.
+  if (cx > 0) ops.push({ kind: 0, count: cx });
+
+  // Reverse and merge consecutive runs of one kind.
+  const runs = [];
+  for (let i = ops.length - 1; i >= 0; i--) {
+    const o = ops[i];
+    const last = runs.length > 0 ? runs[runs.length - 1] : undefined;
+    if (last !== undefined && last.kind === o.kind) last.count += o.count;
+    else runs.push({ kind: o.kind, count: o.count });
+  }
+  return runs;
 }
 
 /** A line as the patch writes it: op + content + newline, and "%" on a line of
@@ -310,7 +379,9 @@ export function run(input) {
 
   const runs = [];
   if (prefix > 0) runs.push({ kind: KEEP, count: prefix });
-  const mid = myersRuns(aMid, N, bMid, M);
+  const mid = (N > 65534 || M > 65534)
+    ? myersRuns32(aMid, N, bMid, M)
+    : myersRuns(aMid, N, bMid, M);
   for (const r of mid) runs.push(r);
   if (suffix > 0) runs.push({ kind: KEEP, count: suffix });
 
